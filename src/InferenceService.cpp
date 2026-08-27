@@ -4,6 +4,7 @@
 #include "../include/OcrService.h"
 #include "../include/TtsManager.h"
 #include "../include/WhisperTranscriber.h"
+#include "../include/ParakeetTranscriber.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -287,49 +288,109 @@ bool InferenceService::initialize(
     // STT
     // -------------------------------------------------------------------------
 
+    const QString backend =
+        qEnvironmentVariable(
+            "TALOS_STT_BACKEND",
+            "parakeet"
+        ).trimmed().toLower();
+
     const QString resolvedSttPath =
         resolveSttModelPath(
             sttModelPath
         );
 
-    if (!resolvedSttPath.isEmpty()) {
-
-        auto transcriber =
-            std::make_unique<WhisperTranscriber>(
-                resolvedSttPath,
-                this
-            );
-
-        if (
-            transcriber->isLoaded()
-        ) {
-
-            m_stt =
-                std::move(
-                    transcriber
-                );
-
-            m_sttReady =
-                true;
-
-        } else {
-
-            emit serviceError(
-                QStringLiteral(
-                    "Failed to load STT model: %1"
-                ).arg(
-                    resolvedSttPath
-                )
-            );
-        }
-
-    } else {
+    if (resolvedSttPath.isEmpty()) {
 
         emit serviceError(
             QStringLiteral(
                 "No STT model path was found."
             )
         );
+
+    } else {
+
+        if (backend == QStringLiteral("parakeet")) {
+
+            qDebug()
+                << "[InferenceService] Using Parakeet STT:"
+                << resolvedSttPath;
+
+            auto transcriber =
+                std::make_unique<ParakeetTranscriber>(
+                    resolvedSttPath,
+                    this
+                );
+
+            if (
+                transcriber->isLoaded()
+            ) {
+
+                m_stt = std::move(
+                        transcriber
+                    );
+
+                m_sttReady =
+                    true;
+
+            } else {
+
+                emit serviceError(
+                    QStringLiteral(
+                        "Failed to load Parakeet STT model: %1"
+                    ).arg(
+                        resolvedSttPath
+                    )
+                );
+            }
+
+        } else if (
+            backend == QStringLiteral("whisper")
+        ) {
+
+            qDebug()
+                << "[InferenceService] Using Whisper STT:"
+                << resolvedSttPath;
+
+            auto transcriber =
+                std::make_unique<WhisperTranscriber>(
+                    resolvedSttPath,
+                    this
+                );
+
+            if (
+                transcriber->isLoaded()
+            ) {
+
+                m_stt =
+                    std::move(
+                        transcriber
+                    );
+
+                m_sttReady =
+                    true;
+
+            } else {
+
+                emit serviceError(
+                    QStringLiteral(
+                        "Failed to load Whisper STT model: %1"
+                    ).arg(
+                        resolvedSttPath
+                    )
+                );
+            }
+
+        } else {
+
+            emit serviceError(
+                QStringLiteral(
+                    "Unknown STT backend '%1'. "
+                    "Use 'whisper' or 'parakeet'."
+                ).arg(
+                    backend
+                )
+            );
+        }
     }
 
     m_initialized =
@@ -904,31 +965,19 @@ QString InferenceService::extractText(
 }
 
 
-// -----------------------------------------------------------------------------
-// STT model resolution
-// -----------------------------------------------------------------------------
-
 QString InferenceService::resolveSttModelPath(
     const QString &requestedPath
 ) const
 {
-    if (!requestedPath.trimmed().isEmpty()) {
+    const QString backend =
+        qEnvironmentVariable(
+            "TALOS_STT_BACKEND",
+            "parakeet"
+        ).trimmed().toLower();
 
-        const QFileInfo info(
-            requestedPath
-        );
-
-        if (
-            info.exists() &&
-            info.isFile() &&
-            info.isReadable()
-        ) {
-
-            return info.absoluteFilePath();
-        }
-
-        return QString();
-    }
+    // -------------------------------------------------------------------------
+    // 1. Explicit environment override
+    // -------------------------------------------------------------------------
 
     const QString environmentPath =
         qEnvironmentVariable(
@@ -947,19 +996,120 @@ QString InferenceService::resolveSttModelPath(
             info.isReadable()
         ) {
 
+            qDebug()
+                << "[InferenceService] Using TALOS_STT_MODEL:"
+                << info.absoluteFilePath();
+
             return info.absoluteFilePath();
+        }
+
+        qWarning()
+            << "[InferenceService] TALOS_STT_MODEL is invalid:"
+            << environmentPath;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Explicit function argument
+    //
+    // Only use it when it matches the selected backend.
+    //
+    // Whisper expects:
+    //   *.bin
+    //
+    // Parakeet expects:
+    //   *.gguf
+    // -------------------------------------------------------------------------
+
+    if (!requestedPath.trimmed().isEmpty()) {
+
+        const QFileInfo info(
+            requestedPath
+        );
+
+        if (
+            info.exists() &&
+            info.isFile() &&
+            info.isReadable()
+        ) {
+
+            const QString suffix =
+                info.suffix().toLower();
+
+            const bool validForWhisper =
+                backend == QStringLiteral("whisper") &&
+                (
+                    suffix == QStringLiteral("bin") ||
+                    suffix == QStringLiteral("gguf")
+                );
+
+            const bool validForParakeet =
+                backend == QStringLiteral("parakeet") &&
+                suffix == QStringLiteral("gguf");
+
+            if (
+                validForWhisper ||
+                validForParakeet
+            ) {
+
+                qDebug()
+                    << "[InferenceService] Using requested STT model:"
+                    << info.absoluteFilePath();
+
+                return info.absoluteFilePath();
+            }
+
+            qWarning()
+                << "[InferenceService] Ignoring STT model incompatible "
+                   "with backend:"
+                << backend
+                << requestedPath;
         }
     }
 
-    const QString modelPath =
-        QDir(
-            QCoreApplication
-                ::applicationDirPath()
-        ).filePath(
-            QStringLiteral(
-                "ggml-tiny.en.bin"
-            )
-        );
+    // -------------------------------------------------------------------------
+    // 3. Backend-specific default
+    // -------------------------------------------------------------------------
+
+    QString modelPath;
+
+    if (
+        backend == QStringLiteral("parakeet")
+    ) {
+
+        modelPath =
+            QDir(
+                QCoreApplication::applicationDirPath()
+            ).filePath(
+                QStringLiteral(
+                    "models/tdt-1.1b-f16.gguf"
+                )
+            );
+
+    } else if (
+        backend == QStringLiteral("whisper")
+    ) {
+
+        modelPath =
+            QDir(
+                QCoreApplication::applicationDirPath()
+            ).filePath(
+                QStringLiteral(
+                    "ggml-tiny.en.bin"
+                )
+            );
+
+    } else {
+
+        qWarning()
+            << "[InferenceService] Unknown STT backend:"
+            << backend;
+
+        return QString();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Validate backend default
+    // -------------------------------------------------------------------------
 
     const QFileInfo info(
         modelPath
@@ -971,8 +1121,18 @@ QString InferenceService::resolveSttModelPath(
         info.isReadable()
     ) {
 
+        qDebug()
+            << "[InferenceService] Using default"
+            << backend
+            << "STT model:"
+            << info.absoluteFilePath();
+
         return info.absoluteFilePath();
     }
+
+    qWarning()
+        << "[InferenceService] Default STT model not found:"
+        << modelPath;
 
     return QString();
 }

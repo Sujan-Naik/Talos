@@ -8,6 +8,10 @@ but in the future the primary interaction mechanism will be voice.
 
 Screen-reading will also be integrated into agentic functionalities, at the moment there is only manual usage. 
 
+The CMAKE automatically installs required models (excluding LLMs which you install within app). 
+
+Ensure you have huggingface-hub installed with pip so they download much faster with XET:  https://huggingface.co/docs/hub/en/xet/index
+
 ## Our Code Base Reviewer
 ![Screenshot of review functionality](assets/review-demo.png)
 

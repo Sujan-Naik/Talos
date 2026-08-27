@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 
+#include "ITranscriber.h"
 #include "LlamaManager.h"
 #include "ModelManager.h"
 
@@ -255,7 +256,7 @@ private:
     std::unique_ptr<TtsManager>
         m_ttsManager;
 
-    std::unique_ptr<WhisperTranscriber>
+    std::unique_ptr<ITranscriber>
         m_stt;
 
     QNetworkAccessManager *
