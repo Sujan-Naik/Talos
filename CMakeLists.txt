@@ -8,7 +8,7 @@ endif()
 
 # =============================================================================
 # Qt
-# =============================================================================
+# ============================================================================
 
 find_package(Qt6 REQUIRED COMPONENTS
         Core
@@ -42,7 +42,6 @@ set(
         CACHE BOOL ""
         FORCE
 )
-
 set(
         WHISPER_BUILD_TESTS
         OFF
@@ -144,6 +143,14 @@ endif()
 # -----------------------------------------------------------------------------
 # Build Parakeet in isolation
 # -----------------------------------------------------------------------------
+#
+# Parakeet builds its own GGML. Talos loads Parakeet as a shared library while
+# GGML itself is static. Therefore all static libraries that are linked into
+# libparakeet must be compiled as position-independent code.
+#
+# CMAKE_POSITION_INDEPENDENT_CODE=ON is passed into Parakeet's separate CMake
+# invocation so it applies to Parakeet AND its vendored GGML targets.
+# -----------------------------------------------------------------------------
 
 ExternalProject_Add(
         parakeet_external
@@ -158,6 +165,11 @@ ExternalProject_Add(
 
         "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
 
+        # Required because Parakeet is built as a shared library while its
+        # vendored GGML libraries remain static.
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+
+        # Build libparakeet.so / .dylib / .dll.
         "-DPARAKEET_SHARED=ON"
 
         "-DPARAKEET_BUILD_TESTS=OFF"
@@ -166,8 +178,7 @@ ExternalProject_Add(
 
         "-DPARAKEET_BUILD_SERVER=OFF"
 
-        # IMPORTANT:
-        # Force Parakeet's GGML components to static libraries.
+        # Parakeet's GGML remains static.
         "-DBUILD_SHARED_LIBS=OFF"
 
         # Do not dynamically load GGML backends.
@@ -175,7 +186,8 @@ ExternalProject_Add(
 
         # Keep Parakeet on CPU for now. Talos/llama remains Vulkan-enabled
         # independently.
-        "-DPARAKEET_GGML_VULKAN=OFF"
+        "-DPARAKEET_GGML_VULKAN=ON"
+
 
         BUILD_COMMAND
         ${CMAKE_COMMAND}
