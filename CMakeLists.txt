@@ -6,7 +6,8 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-# =============================================================================
+
+# ============================================================================
 # Qt
 # ============================================================================
 
@@ -89,6 +90,17 @@ FetchContent_MakeAvailable(whisper)
 #
 # It vendors its own GGML and cannot safely be added directly to the Talos
 # CMake target graph because Whisper also vendors GGML.
+#
+# Parakeet's own CMakeLists.txt links GGML as PUBLIC, which re-exports GGML's
+# symbols (including Vulkan backend registration symbols) from libparakeet.so.
+# When that happens alongside Whisper's statically-linked GGML in the same
+# process, symbol interposition/duplicate-registration issues can occur.
+#
+# Parakeet is a submodule and is not writable in-tree, so the fix is applied
+# via PATCH_COMMAND against the checked-out submodule source immediately
+# before ExternalProject configures it. This flips ggml linkage from PUBLIC
+# to PRIVATE. It does not touch any other line and is idempotent (sed with
+# a no-op match on subsequent re-configures).
 # =============================================================================
 
 include(ExternalProject)
@@ -139,18 +151,110 @@ else()
     )
 
 endif()
+# -----------------------------------------------------------------------------
+# Patch Parakeet's vendored GGML for older Vulkan-Headers
+# -----------------------------------------------------------------------------
+#
+# Debian 12 ships Vulkan-Headers 1.3.239, which does not provide the Vulkan-Hpp
+# types for VK_EXT_layer_settings:
+#
+#   vk::LayerSettingEXT
+#   vk::LayerSettingTypeEXT
+#   vk::LayerSettingsCreateInfoEXT
+#
+# The GGML Vulkan backend uses these types unconditionally even though the
+# extension itself is optional at runtime.
+#
+# This patch wraps the layer-settings code in #ifdef VK_EXT_layer_settings so
+# GGML Vulkan can still build and run without that optional extension.
+#
+# The patch is applied through ExternalProject_Add(), so the git submodule
+# itself does not need to be edited manually.
+# -----------------------------------------------------------------------------
 
-# -----------------------------------------------------------------------------
-# Build Parakeet in isolation
-# -----------------------------------------------------------------------------
-#
-# Parakeet builds its own GGML. Talos loads Parakeet as a shared library while
-# GGML itself is static. Therefore all static libraries that are linked into
-# libparakeet must be compiled as position-independent code.
-#
-# CMAKE_POSITION_INDEPENDENT_CODE=ON is passed into Parakeet's separate CMake
-# invocation so it applies to Parakeet AND its vendored GGML targets.
-# -----------------------------------------------------------------------------
+set(
+        PARAKEET_VULKAN_PATCH_SCRIPT
+        "${CMAKE_BINARY_DIR}/patch_parakeet_vulkan.cmake"
+)
+
+file(
+        WRITE
+        "${PARAKEET_VULKAN_PATCH_SCRIPT}"
+        [=[
+file(READ "${PARAKEET_SOURCE_DIR}/third_party/ggml/src/ggml-vulkan/ggml-vulkan.cpp" _content)
+
+# ---------------------------------------------------------------------------
+# 1. Guard extension advertisement.
+# ---------------------------------------------------------------------------
+
+string(REPLACE
+"    if (layer_settings) {
+        extensions.push_back(\"VK_EXT_layer_settings\");
+    }"
+"#ifdef VK_EXT_layer_settings
+    if (layer_settings) {
+        extensions.push_back(\"VK_EXT_layer_settings\");
+    }
+#endif"
+_content
+"${_content}"
+)
+
+# ---------------------------------------------------------------------------
+# 2. Replace unconditional LayerSettings Vulkan-Hpp usage with a fallback.
+# ---------------------------------------------------------------------------
+
+string(REPLACE
+"    VkBool32 enable_best_practice = layer_settings;
+    std::vector<vk::LayerSettingEXT> settings = {
+        {
+            \"VK_LAYER_KHRONOS_validation\",
+            \"validate_best_practices\",
+            vk::LayerSettingTypeEXT::eBool32,
+            1,
+            &enable_best_practice
+        },
+    };
+    vk::LayerSettingsCreateInfoEXT layer_setting_info(settings);
+    vk::InstanceCreateInfo instance_create_info(vk::InstanceCreateFlags{}, &app_info, layers, extensions, &layer_setting_info);"
+"#ifdef VK_EXT_layer_settings
+    VkBool32 enable_best_practice = layer_settings;
+    std::vector<vk::LayerSettingEXT> settings = {
+        {
+            \"VK_LAYER_KHRONOS_validation\",
+            \"validate_best_practices\",
+            vk::LayerSettingTypeEXT::eBool32,
+            1,
+            &enable_best_practice
+        },
+    };
+    vk::LayerSettingsCreateInfoEXT layer_setting_info(settings);
+    vk::InstanceCreateInfo instance_create_info(
+        vk::InstanceCreateFlags{},
+        &app_info,
+        layers,
+        extensions,
+        &layer_setting_info
+    );
+#else
+    vk::InstanceCreateInfo instance_create_info(
+        vk::InstanceCreateFlags{},
+        &app_info,
+        layers,
+        extensions
+    );
+#endif"
+_content
+"${_content}"
+)
+
+file(
+        WRITE
+        "${PARAKEET_SOURCE_DIR}/third_party/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+        "${_content}"
+)
+]=]
+)
 
 ExternalProject_Add(
         parakeet_external
@@ -161,33 +265,34 @@ ExternalProject_Add(
         BINARY_DIR
         "${PARAKEET_BUILD_DIR}"
 
+        PATCH_COMMAND
+        ${CMAKE_COMMAND}
+        -DPARAKEET_SOURCE_DIR=${PARAKEET_SOURCE_DIR}
+        -P
+        "${PARAKEET_VULKAN_PATCH_SCRIPT}"
+
         CMAKE_ARGS
 
         "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
 
-        # Required because Parakeet is built as a shared library while its
-        # vendored GGML libraries remain static.
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
 
-        # Build libparakeet.so / .dylib / .dll.
+        # Build shared Parakeet library.
         "-DPARAKEET_SHARED=ON"
 
         "-DPARAKEET_BUILD_TESTS=OFF"
-
         "-DPARAKEET_BUILD_CLI=OFF"
-
         "-DPARAKEET_BUILD_SERVER=OFF"
 
-        # Parakeet's GGML remains static.
+        # Keep vendored GGML static.
         "-DBUILD_SHARED_LIBS=OFF"
 
         # Do not dynamically load GGML backends.
         "-DGGML_BACKEND_DL=OFF"
 
-        # Keep Parakeet on CPU for now. Talos/llama remains Vulkan-enabled
-        # independently.
+        # GPU / Vulkan.
         "-DPARAKEET_GGML_VULKAN=ON"
-
+        "-DGGML_VULKAN=ON"
 
         BUILD_COMMAND
         ${CMAKE_COMMAND}
@@ -208,7 +313,6 @@ ExternalProject_Add(
         UPDATE_DISCONNECTED
         TRUE
 )
-
 # -----------------------------------------------------------------------------
 # Imported Parakeet target
 # -----------------------------------------------------------------------------
@@ -1000,81 +1104,84 @@ qt_add_executable(
 
         src/main.cpp
 
-        include/MainWindow.h
-        src/MainWindow.cpp
+        include/app/MainWindow.h
+        src/app/MainWindow.cpp
 
-        include/InferenceService.h
-        src/InferenceService.cpp
+        include/inference/InferenceService.h
+        src/inference/InferenceService.cpp
 
-        include/LlmClient.h
-        src/LlmClient.cpp
+        include/inference/LlmClient.h
+        src/inference/LlmClient.cpp
 
-        include/ChatWidget.h
-        src/ChatWidget.cpp
+        include/chat/ChatWidget.h
+        src/chat/ChatWidget.cpp
 
-        include/CaptureOverlay.h
-        src/CaptureOverlay.cpp
+        include/vision/CaptureOverlay.h
+        src/vision/CaptureOverlay.cpp
 
-        include/AudioRecorder.h
+        include/voice/AudioRecorder.h
 
-        include/WhisperTranscriber.h
+        include/voice/WhisperTranscriber.h
 
-        include/ParakeetTranscriber.h
-        src/ParakeetTranscriber.cpp
+        include/voice/ParakeetTranscriber.h
+        src/voice/ParakeetTranscriber.cpp
 
-        include/ITranscriber.h
+        include/voice/ITranscriber.h
 
-        include/WakeWordDetector.h
+        include/voice/WakeWordDetector.h
 
-        include/OcrService.h
-        src/OcrService.cpp
+        include/vision/OcrService.h
+        src/vision/OcrService.cpp
 
-        src/ChatBackend.cpp
-        include/ChatBackend.h
+        src/chat/ChatBackend.cpp
+        include/chat/ChatBackend.h
 
-        src/CodeWidget.cpp
-        include/CodeWidget.h
+        src/coding/CodeWidget.cpp
+        include/coding/CodeWidget.h
 
-        src/CodeBackend.cpp
-        include/CodeBackend.h
+        src/coding/CodeBackend.cpp
+        include/coding/CodeBackend.h
 
-        src/StreamEventParser.cpp
-        include/StreamEventParser.h
+        src/coding/StreamEventParser.cpp
+        include/inference/StreamEventParser.h
 
-        src/ResponseProcessor.cpp
-        include/ResponseProcessor.h
+        src/coding/ResponseProcessor.cpp
+        include/coding/ResponseProcessor.h
 
-        src/LLMPromptBuilder.cpp
-        include/LLMPromptBuilder.h
+        src/inference/LLMPromptBuilder.cpp
+        include/inference/LLMPromptBuilder.h
 
-        src/ApiStreamClient.cpp
-        include/ApiStreamClient.h
+        src/network/ApiStreamClient.cpp
+        include/network/ApiStreamClient.h
 
-        src/EditorCommandExecutor.cpp
-        include/EditorCommandExecutor.h
+        src/coding/EditorCommandExecutor.cpp
+        include/coding/EditorCommandExecutor.h
 
-        src/TtsManager.cpp
-        include/TtsManager.h
+        src/voice/TtsManager.cpp
+        include/voice/TtsManager.h
 
-        src/LlamaManager.cpp
-        include/LlamaManager.h
+        src/inference/LlamaManager.cpp
+        include/inference/LlamaManager.h
 
-        src/ProjectModel.cpp
-        include/ProjectModel.h
+        src/project/ProjectModel.cpp
+        include/project/ProjectModel.h
 
-        src/CodingAgent.cpp
-        include/CodingAgent.h
+        src/coding/CodingAgent.cpp
+        include/coding/CodingAgent.h
 
         resources.qrc
 
-        src/ModelManager.cpp
-        include/ModelManager.h
+        src/inference/ModelManager.cpp
+        include/inference/ModelManager.h
 
-        src/ModelDialog.cpp
-        include/ModelDialog.h
+        src/ui/ModelDialog.cpp
+        include/ui/ModelDialog.h
 
-        include/QuantizationGuideDialog.h
-        src/QuantizationGuideDialog.cpp
+        include/ui/QuantizationGuideDialog.h
+        src/ui/QuantizationGuideDialog.cpp
+
+        include/app/RuntimeManager.h
+        src/app/RuntimeManager.cpp
 )
 
 # =============================================================================

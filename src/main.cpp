@@ -4,9 +4,10 @@
 #include <QtWebEngineCore/QWebEngineProfile>
 #include <QtWebEngineCore/QWebEngineSettings>
 
-#include "InferenceService.h"
-#include "LlamaManager.h"
-#include "MainWindow.h"
+
+#include "app/MainWindow.h"
+#include "inference/InferenceService.h"
+#include "inference/LlamaManager.h"
 
 static LlamaManager::Backend configuredLlamaBackend()
 {
